@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/opensearch-project/opensearch-go/v4/opensearchapi"
@@ -17,11 +18,13 @@ import (
 )
 
 type logBulkIndexer struct {
-	bulkAction  string
-	pipeline    string
-	model       mappingModel
-	errs        []error
-	bulkIndexer opensearchutil.BulkIndexer
+	bulkAction      string
+	pipeline        string
+	model           mappingModel
+	mu              sync.Mutex
+	retryWholeBatch bool
+	errs            []error
+	bulkIndexer     opensearchutil.BulkIndexer
 }
 
 func newLogBulkIndexer(bulkAction string, model mappingModel, pipeline string) *logBulkIndexer {
@@ -35,27 +38,45 @@ func (lbi *logBulkIndexer) start(client *opensearchapi.Client) error {
 }
 
 func (lbi *logBulkIndexer) joinedError() error {
-	return errors.Join(lbi.errs...)
+	lbi.mu.Lock()
+	defer lbi.mu.Unlock()
+	err := errors.Join(lbi.errs...)
+	if lbi.retryWholeBatch {
+		return wholeRequestError(err)
+	}
+	return err
 }
 
 func (lbi *logBulkIndexer) close(ctx context.Context) {
 	closeErr := lbi.bulkIndexer.Close(ctx)
 	if closeErr != nil {
-		lbi.errs = append(lbi.errs, closeErr)
+		lbi.appendRequestError(closeErr)
 	}
 }
 
 func (lbi *logBulkIndexer) onIndexerError(_ context.Context, indexerErr error) {
 	if indexerErr != nil {
-		lbi.appendPermanentError(consumererror.NewPermanent(indexerErr))
+		lbi.appendRequestError(indexerErr)
 	}
 }
 
+// Add/Close and indexer-level failures leave request delivery uncertain.
+func (lbi *logBulkIndexer) appendRequestError(err error) {
+	lbi.mu.Lock()
+	defer lbi.mu.Unlock()
+	lbi.retryWholeBatch = true
+	lbi.errs = append(lbi.errs, err)
+}
+
 func (lbi *logBulkIndexer) appendPermanentError(e error) {
+	lbi.mu.Lock()
+	defer lbi.mu.Unlock()
 	lbi.errs = append(lbi.errs, consumererror.NewPermanent(e))
 }
 
 func (lbi *logBulkIndexer) appendRetryLogError(err error, log plog.Logs) {
+	lbi.mu.Lock()
+	defer lbi.mu.Unlock()
 	lbi.errs = append(lbi.errs, consumererror.NewLogs(err, log))
 }
 
@@ -98,7 +119,7 @@ func (lbi *logBulkIndexer) processItem(ctx context.Context, indexName string, re
 		bi.OnFailure = ItemFailureHandler
 		err = lbi.bulkIndexer.Add(ctx, bi)
 		if err != nil {
-			lbi.appendRetryLogError(err, makeLog(resource, resourceSchemaURL, scope, scopeSchemaURL, logRecord))
+			lbi.appendRequestError(err)
 		}
 	}
 }
@@ -128,8 +149,13 @@ func (lbi *logBulkIndexer) processItemFailure(resp opensearchapi.BulkRespItem, i
 		// Non-recoverable OpenSearch error while indexing document
 		lbi.appendPermanentError(responseAsError(resp))
 	default:
-		// Encoding error. We didn't even attempt to send the event
-		lbi.appendPermanentError(itemErr)
+		// No server item status: transport failures leave delivery uncertain;
+		// local encoding failures remain permanent.
+		if isRetryableError(itemErr) {
+			lbi.appendRequestError(itemErr)
+		} else {
+			lbi.appendPermanentError(itemErr)
+		}
 	}
 }
 

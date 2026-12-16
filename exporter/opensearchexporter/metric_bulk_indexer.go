@@ -7,7 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net"
+	"sync"
 	"time"
 
 	"github.com/opensearch-project/opensearch-go/v4/opensearchapi"
@@ -18,11 +18,13 @@ import (
 )
 
 type metricBulkIndexer struct {
-	bulkAction  string
-	pipeline    string
-	model       mappingModel
-	errs        []error
-	bulkIndexer opensearchutil.BulkIndexer
+	bulkAction      string
+	pipeline        string
+	model           mappingModel
+	mu              sync.Mutex
+	retryWholeBatch bool
+	errs            []error
+	bulkIndexer     opensearchutil.BulkIndexer
 }
 
 func newMetricBulkIndexer(bulkAction string, model mappingModel, pipeline string) *metricBulkIndexer {
@@ -36,31 +38,45 @@ func (mbi *metricBulkIndexer) start(client *opensearchapi.Client) error {
 }
 
 func (mbi *metricBulkIndexer) joinedError() error {
-	return errors.Join(mbi.errs...)
+	mbi.mu.Lock()
+	defer mbi.mu.Unlock()
+	err := errors.Join(mbi.errs...)
+	if mbi.retryWholeBatch {
+		return wholeRequestError(err)
+	}
+	return err
 }
 
 func (mbi *metricBulkIndexer) close(ctx context.Context) {
 	closeErr := mbi.bulkIndexer.Close(ctx)
 	if closeErr != nil {
-		mbi.errs = append(mbi.errs, closeErr)
+		mbi.appendRequestError(closeErr)
 	}
 }
 
 func (mbi *metricBulkIndexer) onIndexerError(_ context.Context, indexerErr error) {
 	if indexerErr != nil {
-		// Indexer-level errors are transport/flush failures (connection refused,
-		// timeout, DNS). They are transient, so surface them as a retryable error
-		// and let exporterhelper's retry_on_failure resend the batch instead of
-		// dropping it as permanent.
-		mbi.errs = append(mbi.errs, indexerErr)
+		mbi.appendRequestError(indexerErr)
 	}
 }
 
+// Add/Close and indexer-level failures leave request delivery uncertain.
+func (mbi *metricBulkIndexer) appendRequestError(err error) {
+	mbi.mu.Lock()
+	defer mbi.mu.Unlock()
+	mbi.retryWholeBatch = true
+	mbi.errs = append(mbi.errs, err)
+}
+
 func (mbi *metricBulkIndexer) appendPermanentError(e error) {
+	mbi.mu.Lock()
+	defer mbi.mu.Unlock()
 	mbi.errs = append(mbi.errs, consumererror.NewPermanent(e))
 }
 
 func (mbi *metricBulkIndexer) appendRetryMetricError(err error, metrics pmetric.Metrics) {
+	mbi.mu.Lock()
+	defer mbi.mu.Unlock()
 	mbi.errs = append(mbi.errs, consumererror.NewMetrics(err, metrics))
 }
 
@@ -147,7 +163,7 @@ func (mbi *metricBulkIndexer) processItem(
 		bi.OnFailure = ItemFailureHandler
 		err = mbi.bulkIndexer.Add(ctx, bi)
 		if err != nil {
-			mbi.appendRetryMetricError(err, makeMetric(resource, resourceSchemaURL, scope, scopeSchemaURL, metric, dp))
+			mbi.appendRequestError(err)
 		}
 	}
 }
@@ -209,52 +225,12 @@ func (mbi *metricBulkIndexer) processItemFailure(resp opensearchapi.BulkRespItem
 		// Non-recoverable OpenSearch error while indexing document
 		mbi.appendPermanentError(responseAsError(resp))
 	default:
-		// No server status classified the item, so this is either a flush/
-		// transport failure (retry) or an encoding failure we never sent
-		// (permanent). On a flush failure opensearchutil reports the same error
-		// through both this per-item path and onIndexerError, so both must land
-		// on retryable or the joined error is still permanent via errors.As.
-		//
-		// The retryable error is deliberately bare rather than carrying this one
-		// data point. A flush failure fires this callback for every buffered item,
-		// and exporterhelper's OnError resolves the first consumererror it finds
-		// and retries only that payload, so wrapping here would narrow the retry
-		// to a single data point and silently drop the rest of the batch. With no
-		// payload attached, OnError falls through and the whole request is resent.
 		if isRetryableError(itemErr) {
-			mbi.errs = append(mbi.errs, itemErr)
+			mbi.appendRequestError(itemErr)
 		} else {
 			mbi.appendPermanentError(itemErr)
 		}
 	}
-}
-
-// isRetryableError reports whether err is a transient transport/flush failure
-// (connection refused, timeout, DNS) that should be retried rather than dropped
-// as permanent. Encoding failures, which never leave the process, are not
-// transport errors and remain permanent.
-//
-// The net.Error check is deliberately broad. It also matches durable
-// misconfigurations that arrive wrapped in *net.OpError or *url.Error, such as
-// an untrusted certificate or a hostname that does not resolve, so those are
-// retried until the retry sender gives up rather than dropped immediately. That
-// is bounded by max_elapsed_time and is the safer default: misclassifying a
-// transient failure as permanent loses data, whereas misclassifying a permanent
-// one only costs retries.
-//
-// context.Canceled is included because a cancelled context reaches this path as
-// a flush failure for data that was never accepted. Treating it as permanent
-// would drop that batch on shutdown; treating it as retryable lets the retry
-// sender return immediately on ctx.Done() and leave the data to the queue.
-func isRetryableError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr)
 }
 
 func (mbi *metricBulkIndexer) newBulkIndexerItem(document []byte, indexName string) opensearchutil.BulkIndexerItem {

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/opensearch-project/opensearch-go/v4/opensearchapi"
@@ -19,11 +20,13 @@ import (
 )
 
 type traceBulkIndexer struct {
-	bulkAction  string
-	pipeline    string
-	model       mappingModel
-	errs        []error
-	bulkIndexer opensearchutil.BulkIndexer
+	bulkAction      string
+	pipeline        string
+	model           mappingModel
+	mu              sync.Mutex
+	retryWholeBatch bool
+	errs            []error
+	bulkIndexer     opensearchutil.BulkIndexer
 }
 
 func newTraceBulkIndexer(bulkAction string, model mappingModel, pipeline string) *traceBulkIndexer {
@@ -31,7 +34,13 @@ func newTraceBulkIndexer(bulkAction string, model mappingModel, pipeline string)
 }
 
 func (tbi *traceBulkIndexer) joinedError() error {
-	return errors.Join(tbi.errs...)
+	tbi.mu.Lock()
+	defer tbi.mu.Unlock()
+	err := errors.Join(tbi.errs...)
+	if tbi.retryWholeBatch {
+		return wholeRequestError(err)
+	}
+	return err
 }
 
 func (tbi *traceBulkIndexer) start(client *opensearchapi.Client) error {
@@ -43,21 +52,33 @@ func (tbi *traceBulkIndexer) start(client *opensearchapi.Client) error {
 func (tbi *traceBulkIndexer) close(ctx context.Context) {
 	closeErr := tbi.bulkIndexer.Close(ctx)
 	if closeErr != nil {
-		tbi.errs = append(tbi.errs, closeErr)
+		tbi.appendRequestError(closeErr)
 	}
 }
 
 func (tbi *traceBulkIndexer) onIndexerError(_ context.Context, indexerErr error) {
 	if indexerErr != nil {
-		tbi.appendPermanentError(consumererror.NewPermanent(indexerErr))
+		tbi.appendRequestError(indexerErr)
 	}
 }
 
+// Add/Close and indexer-level failures leave request delivery uncertain.
+func (tbi *traceBulkIndexer) appendRequestError(err error) {
+	tbi.mu.Lock()
+	defer tbi.mu.Unlock()
+	tbi.retryWholeBatch = true
+	tbi.errs = append(tbi.errs, err)
+}
+
 func (tbi *traceBulkIndexer) appendPermanentError(e error) {
+	tbi.mu.Lock()
+	defer tbi.mu.Unlock()
 	tbi.errs = append(tbi.errs, consumererror.NewPermanent(e))
 }
 
 func (tbi *traceBulkIndexer) appendRetryTraceError(err error, trace ptrace.Traces) {
+	tbi.mu.Lock()
+	defer tbi.mu.Unlock()
 	tbi.errs = append(tbi.errs, consumererror.NewTraces(err, trace))
 }
 
@@ -100,7 +121,7 @@ func (tbi *traceBulkIndexer) processItem(ctx context.Context, indexName string, 
 		bi.OnFailure = ItemFailureHandler
 		err = tbi.bulkIndexer.Add(ctx, bi)
 		if err != nil {
-			tbi.appendRetryTraceError(err, makeTrace(resource, resourceSchemaURL, scope, scopeSchemaURL, span))
+			tbi.appendRequestError(err)
 		}
 	}
 }
@@ -130,8 +151,13 @@ func (tbi *traceBulkIndexer) processItemFailure(resp opensearchapi.BulkRespItem,
 		// Non-recoverable OpenSearch error while indexing document
 		tbi.appendPermanentError(responseAsError(resp))
 	default:
-		// Encoding error. We didn't even attempt to send the event
-		tbi.appendPermanentError(itemErr)
+		// No server item status: transport failures leave delivery uncertain;
+		// local encoding failures remain permanent.
+		if isRetryableError(itemErr) {
+			tbi.appendRequestError(itemErr)
+		} else {
+			tbi.appendPermanentError(itemErr)
+		}
 	}
 }
 

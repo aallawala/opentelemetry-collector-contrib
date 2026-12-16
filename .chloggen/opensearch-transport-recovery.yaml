@@ -1,0 +1,4 @@
+change_type: bug_fix
+component: exporter/opensearch
+note: Retry the whole request after bulk transport failures for logs, traces, and metrics.
+issues: [49208]
